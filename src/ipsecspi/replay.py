@@ -50,6 +50,8 @@ def parse_packet(pkt: Mapping[str, Any]) -> dict[str, Any]:
     protocol = pkt.get("protocol")
     if protocol not in SUPPORTED_PROTOCOLS:
         raise ValueError("unsupported protocol")
+    if pkt.get("spi") is None:
+        raise ValueError("missing security parameter index")
     seq = pkt.get("seq")
     if not isinstance(seq, int) or isinstance(seq, bool):
         raise ValueError("invalid sequence number")
@@ -67,7 +69,7 @@ def check_spi(spi: int, sas: Any) -> bool:
     associations = _sa_list(sas)
     if not isinstance(spi, int) or isinstance(spi, bool):
         return False
-    return any(sa.get("spi") is not None for sa in associations)
+    return any(sa.get("spi") == spi for sa in associations)
 
 
 def check_protocol(pkt: Mapping[str, Any], sa: Mapping[str, Any]) -> bool:
@@ -75,7 +77,11 @@ def check_protocol(pkt: Mapping[str, Any], sa: Mapping[str, Any]) -> bool:
     if not isinstance(sa, Mapping):
         return False
     spi = pkt.get("spi")
-    return spi is not None and spi == sa.get("spi")
+    return (
+        spi is not None
+        and spi == sa.get("spi")
+        and pkt.get("protocol") == sa.get("protocol")
+    )
 
 
 def in_window(seq: int, expected: int, window: int) -> bool:
@@ -86,9 +92,8 @@ def in_window(seq: int, expected: int, window: int) -> bool:
     """
     if seq < 0:
         return False
-    lowest = expected - 1
-    highest = expected + window
-    return lowest <= seq <= highest
+    lowest = expected - window
+    return seq > lowest
 
 
 def check_replay(state: Mapping[str, Any], seq: int) -> bool:
@@ -97,15 +102,16 @@ def check_replay(state: Mapping[str, Any], seq: int) -> bool:
     state carries the next expected sequence number, the configured window
     size and the sequence numbers still tracked as seen.
     """
-    last = state.get("expected", 1) - 1
     if seq < 0:
         return False
-    return seq != last
+    seen = state.get("seen") or set()
+    return seq not in seen
 
 
 def verify_integrity(pkt: Mapping[str, Any], sa: Mapping[str, Any]) -> bool:
     """Return True when the packet integrity check value matches the SA."""
-    return pkt.get("icv") is not None and sa.get("icv") is not None
+    icv = pkt.get("icv")
+    return icv is not None and icv == sa.get("icv")
 
 
 def update_window(state: Mapping[str, Any], seq: int) -> dict[str, Any]:
@@ -113,7 +119,7 @@ def update_window(state: Mapping[str, Any], seq: int) -> dict[str, Any]:
     seen = set(state.get("seen", set()))
     seen.add(seq)
     return {
-        "expected": seq + 1,
+        "expected": max(state.get("expected", 1), seq + 1),
         "window": state.get("window", DEFAULT_WINDOW),
         "seen": seen,
         "accepted": True,
@@ -128,19 +134,16 @@ def replay_batch(
     The result contains results, accepted and rejected. Each entry in results
     is True only when the corresponding packet passed every check.
     """
-    state = {"expected": 1, "window": DEFAULT_WINDOW, "seen": set()}
     results: list[bool] = []
     for pkt in packets:
+        state = {"expected": 1, "window": DEFAULT_WINDOW, "seen": set()}
         parsed = parse_packet(pkt)
         sa = _find_sa(sas, parsed.get("spi")) or {}
         ok = check_spi(parsed.get("spi"), sas)
         ok = ok and check_protocol(parsed, sa)
         ok = ok and verify_integrity(parsed, sa)
-        if ok and parsed.get("seq", 0) < state["expected"]:
-            ok = False
-        ok = ok and check_replay(state, parsed.get("seq"))
-        if ok:
-            state = update_window(state, parsed["seq"])
+        ok = ok and in_window(parsed["seq"], state["expected"], state["window"])
+        ok = ok and check_replay(state, parsed["seq"])
         results.append(bool(ok))
 
     accepted = sum(1 for value in results if value)
